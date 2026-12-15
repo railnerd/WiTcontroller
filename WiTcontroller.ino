@@ -150,6 +150,7 @@ int foundWitServersPorts[maxFoundWitServers];
 String foundWitServersNames[maxFoundWitServers];
 int foundWitServersCount = 0;
 bool autoConnectToFirstDefinedServer = AUTO_CONNECT_TO_FIRST_DEFINED_SERVER;
+bool autoConnectAttempted = false;
 bool autoConnectToFirstWiThrottleServer = AUTO_CONNECT_TO_FIRST_WITHROTTLE_SERVER;
 int outboundCmdsMininumDelay = OUTBOUND_COMMANDS_MINIMUM_DELAY;
 bool commandsNeedLeadingCrLf = SEND_LEADING_CR_LF_FOR_COMMANDS;
@@ -727,12 +728,44 @@ void browseSsids() { // show the found SSIDs
     keypadUseType = KEYPAD_USE_SELECT_SSID_FROM_FOUND;
     ssidConnectionState = CONNECTION_STATE_SELECTION_REQUIRED;
 
-    if ((foundSsidsCount>0) && (autoConnectToFirstDefinedServer)) {
-      for (int i=0; i<foundSsidsCount; i++) { 
-        if (foundSsids[i] == ssids[0]) {
+    if ((foundSsidsCount > 0) && (autoConnectToFirstDefinedServer) && (!autoConnectAttempted)) {
+      bool autoMatched = false;
+
+      // Pass 1: check configured networks in priority order
+      for (int k = 0; k < maxSsids && !autoMatched; k++) {
+        if (ssids[k].length() == 0) continue;
+        for (int i = 0; i < foundSsidsCount; i++) {
+          if (foundSsids[i] == ssids[k]) {
+            selectedSsid = foundSsids[i];
+            getSsidPasswordAndWitIpForFound();
+            autoConnectAttempted = true;
+            if (selectedSsidPassword.length() > 0 || foundSsidsOpen[i]) {
+              ssidConnectionState = CONNECTION_STATE_SELECTED;
+              autoMatched = true;
+            }
+            break;
+          }
+        }
+      }
+
+      // Pass 2: check NVS-saved networks, preferring strongest RSSI
+      if (!autoMatched) {
+        int bestIdx = -1;
+        String bestPwd = "";
+        for (int i = 0; i < foundSsidsCount; i++) {
+          String savedPwd = "";
+          if (retrieveSavedPasswordForSsid(foundSsids[i], savedPwd)) {
+            if (bestIdx < 0 || foundSsidRssis[i] > foundSsidRssis[bestIdx]) {
+              bestIdx = i;
+              bestPwd = savedPwd;
+            }
+          }
+        }
+        if (bestIdx >= 0) {
+          autoConnectAttempted = true;
+          selectedSsid = foundSsids[bestIdx];
+          selectedSsidPassword = bestPwd;
           ssidConnectionState = CONNECTION_STATE_SELECTED;
-          selectedSsid = foundSsids[i];
-          getSsidPasswordAndWitIpForFound();
         }
       }
     }
@@ -956,7 +989,12 @@ void connectSsid() {
       
       WiFi.disconnect();      
       ssidConnectionState = CONNECTION_STATE_DISCONNECTED;
-      ssidSelectionSource = SSID_CONNECTION_SOURCE_LIST;
+      #ifdef TARGET_M5DIAL
+        autoConnectAttempted = true;
+        ssidSelectionSource = SSID_CONNECTION_SOURCE_BROWSE;
+      #else
+        ssidSelectionSource = SSID_CONNECTION_SOURCE_LIST;
+      #endif
     }
   }
 }
@@ -1379,25 +1417,41 @@ void writePreferences() {
   nvsPrefs.end();
 }
 
-boolean retrieveSsidAndPasswordPreference() {
-  debug_println("retrieveSsidAndPasswordPreference()");
+boolean retrieveSavedPasswordForSsid(const String& ssid, String& outPwd) {
   boolean found = false;
+  if (ssid.length() == 0) return false;
 
   nvsPrefs.begin("WitController", true); // read mode
   nvsInit = nvsPrefs.isKey("nvsInit");
   if (nvsInit) {
-    const char *key = ("ssid_"+selectedSsid).c_str();
-    if (nvsPrefs.isKey(key)) {
-      retrievedSsid = selectedSsid;
-      retrievedPassword = nvsPrefs.getString(key);
+    if (nvsPrefs.isKey("lastSsid") && nvsPrefs.getString("lastSsid") == ssid && nvsPrefs.isKey("lastPwd")) {
+      outPwd = nvsPrefs.getString("lastPwd");
       found = true;
-      debug_println("retrieveSsidAndPasswordPreference(): Found:" + retrievedSsid + " pwd: " + retrievedPassword);
+    } else {
+      String keyStr = ("ssid_" + ssid).substring(0, 15);
+      const char *key = keyStr.c_str();
+      if (nvsPrefs.isKey(key)) {
+        outPwd = nvsPrefs.getString(key);
+        found = true;
+      }
     }
+  }
+  nvsPrefs.end();
+  return found;
+}
+
+boolean retrieveSsidAndPasswordPreference() {
+  debug_println("retrieveSsidAndPasswordPreference()");
+  boolean found = false;
+
+  if (retrieveSavedPasswordForSsid(selectedSsid, retrievedPassword)) {
+    retrievedSsid = selectedSsid;
+    found = true;
+    debug_println("retrieveSsidAndPasswordPreference(): Found:" + retrievedSsid + " pwd: " + retrievedPassword);
   } else {
-    debug_println("retrieveSsidAndPasswordPreference(): Non-volitile storage not initialised");
+    debug_println("retrieveSsidAndPasswordPreference(): Not found or NVS not initialised");
   }
   preferencesRead = true;
-  nvsPrefs.end();
 
   return found;
 }
@@ -1406,17 +1460,23 @@ void saveSsidAndPasswordPreference() {
   debug_println("writeSsidAndPassword(): Writing SSID and password to non-volitile storage ");
   nvsPrefs.begin("WitController", false); // write mode
 
-  if (nvsInit) {
-    const char *key = ("ssid_"+selectedSsid).c_str();
-    String val = ssidPasswordEntered;
-    if (nvsPrefs.isKey(key)) {
-      nvsPrefs.remove(key);
-    }
-    nvsPrefs.putString(key, val);
-    debug_println("saveSsidAndPasswordPreference(): Saved:" + retrievedSsid + " pwd: " + val);
-  } else {
-    debug_println("writePreferences(): Non-volitile storage not initialised");
+  if (!nvsPrefs.isKey("nvsInit")) {
+    nvsPrefs.putBool("nvsInit", true);
+    nvsInit = true;
   }
+
+  String keyStr = ("ssid_" + selectedSsid).substring(0, 15);
+  const char *key = keyStr.c_str();
+  String val = ssidPasswordEntered;
+  if (nvsPrefs.isKey(key)) {
+    nvsPrefs.remove(key);
+  }
+  nvsPrefs.putString(key, val);
+  nvsPrefs.putString("lastSsid", selectedSsid);
+  nvsPrefs.putString("lastPwd", val);
+  retrievedSsid = selectedSsid;
+  retrievedPassword = val;
+  debug_println("saveSsidAndPasswordPreference(): Saved:" + retrievedSsid + " pwd: " + val);
   nvsPrefs.end();
 }
 

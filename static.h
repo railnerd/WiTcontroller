@@ -744,11 +744,19 @@ const char ssidPasswordBlankChar = 164;
 // *******************************************************************************************************************
 
 #ifndef AUTO_CONNECT_TO_FIRST_DEFINED_SERVER
-  #define AUTO_CONNECT_TO_FIRST_DEFINED_SERVER false
+  #ifdef TARGET_M5DIAL
+    #define AUTO_CONNECT_TO_FIRST_DEFINED_SERVER true
+  #else
+    #define AUTO_CONNECT_TO_FIRST_DEFINED_SERVER false
+  #endif
 #endif
 
 #ifndef AUTO_CONNECT_TO_FIRST_WITHROTTLE_SERVER
-  #define AUTO_CONNECT_TO_FIRST_WITHROTTLE_SERVER false
+  #ifdef TARGET_M5DIAL
+    #define AUTO_CONNECT_TO_FIRST_WITHROTTLE_SERVER true
+  #else
+    #define AUTO_CONNECT_TO_FIRST_WITHROTTLE_SERVER false
+  #endif
 #endif
 
 #ifndef OUTBOUND_COMMANDS_MINIMUM_DELAY
