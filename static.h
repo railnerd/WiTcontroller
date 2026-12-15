@@ -907,7 +907,11 @@ const char ssidPasswordBlankChar = 164;
 // *******************************************************************************************************************
 // other options
 #ifndef HASH_SHOWS_FUNCTIONS_INSTEAD_OF_KEY_DEFS
+  #ifdef TARGET_M5DIAL
+    #define HASH_SHOWS_FUNCTIONS_INSTEAD_OF_KEY_DEFS true
+  #else
     #define HASH_SHOWS_FUNCTIONS_INSTEAD_OF_KEY_DEFS false  // default if not defined in config_buttons.h
+  #endif
 #endif
 
 #ifndef SHOW_LONGER_FUNCTION_LABELS
