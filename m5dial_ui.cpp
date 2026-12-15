@@ -531,16 +531,18 @@ void m5dial_render_speed(const String& sLocos,
 
   // Center speed readout
   if (hasLoco) {
-    canvas.setTextSize(4);
-    uint16_t spdCol = (currentSpeed[currentThrottleIndex] == 0)
-                          ? TFT_WHITE
-                          : ((currentDirection[currentThrottleIndex] == Forward) ? kColFwd : kColRev);
+    uint16_t dirCol = (currentDirection[currentThrottleIndex] == Forward) ? kColFwd : kColRev;
+    uint16_t spdCol = (currentSpeed[currentThrottleIndex] == 0) ? TFT_WHITE : dirCol;
+
+    canvas.setFont(&fonts::FreeSansBold24pt7b);
+    canvas.setTextSize(1);
     canvas.setTextColor(spdCol, kColBg);
     canvas.drawString(sSpeed, 120, 108);
 
-    canvas.setTextSize(2);
-    canvas.setTextColor(spdCol, kColBg);
-    canvas.drawString(sDirection, 120, 138);
+    canvas.setFont(&fonts::FreeSansBold12pt7b);
+    canvas.setTextSize(1);
+    canvas.setTextColor(dirCol, kColBg);
+    canvas.drawString(sDirection, 120, 140);
   } else {
     canvas.setFont(&fonts::Font2);
     canvas.setTextSize(1);
@@ -549,6 +551,7 @@ void m5dial_render_speed(const String& sLocos,
     canvas.setFont(&fonts::Font0);
     canvas.drawString("to select loco", 120, 128);
   }
+  canvas.setFont(&fonts::Font0);
 
   // Status indicators (multiplier, heartbeat off, guest mode)
   canvas.setTextSize(1);
@@ -571,9 +574,9 @@ void m5dial_render_speed(const String& sLocos,
   canvas.setFont(&fonts::Font2);
   for (int i = 0; i < 10 && shownFns < 6; i++) {
     if (functionStates[currentThrottleIndex][i]) {
-      canvas.fillRoundRect(pillX, 152, 26, 18, 4, kColHighlight);
+      canvas.fillRoundRect(pillX, 154, 26, 18, 4, kColHighlight);
       canvas.setTextColor(TFT_WHITE, kColHighlight);
-      canvas.drawString("F" + String(i), pillX + 13, 161);
+      canvas.drawString("F" + String(i), pillX + 13, 163);
       pillX += 29;
       shownFns++;
     }
