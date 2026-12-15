@@ -128,11 +128,15 @@ void ssidPasswordAddChar(char);
 void ssidPasswordDeleteChar(char);
 void buildWitEntry(void);
 
+#ifndef TARGET_M5DIAL
 void IRAM_ATTR readEncoderISR(void);
+#endif
 void rotary_onButtonClick(void);
 void rotary_loop(void);
 void encoderSpeedChange(bool, int);
+#ifndef TARGET_M5DIAL
 void keypadEvent(KeypadEvent);
+#endif
 void initialiseAdditionalButtons(void);
 void additionalButtonLoop(void);
 

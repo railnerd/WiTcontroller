@@ -19,10 +19,12 @@
 // ----------------------
 
 // use the Arduino IDE 'Library' Manager to get these libraries
+#ifndef TARGET_M5DIAL
 #include <Keypad.h>               // https://www.arduinolibraries.info/libraries/keypad                        GPL 3.0
 #include <U8g2lib.h>              // https://github.com/olikraus/u8g2  (Just get "U8g2" via the Arduino IDE Library Manager)   new-bsd
-#include <WiThrottleProtocol.h>   // https://github.com/flash62au/WiThrottleProtocol                           Creative Commons 4.0  Attribution-ShareAlike
 #include <AiEsp32RotaryEncoder.h> // https://github.com/igorantolic/ai-esp32-rotary-encoder                    GPL 2.0
+#endif
+#include <WiThrottleProtocol.h>   // https://github.com/flash62au/WiThrottleProtocol                           Creative Commons 4.0  Attribution-ShareAlike
 
 // this library is included with the WiTcontroller code
 #include "Pangodream_18650_CL.h"  // https://github.com/pangodream/18650CL                                     Copyright (c) 2019 Pangodream
@@ -35,6 +37,9 @@
 #include "static.h"
 #include "actions.h"
 #include "WiTcontroller.h"
+#ifdef TARGET_M5DIAL
+#include "m5dial_hal.h"
+#endif
 
 #if WITCONTROLLER_DEBUG == 0
  #define debug_print(params...) Serial.print(params)
@@ -1157,7 +1162,9 @@ void connectWitServer() {
     }
     writeOledArray(false, false, true, true);
     writeOledBattery();
+#ifndef TARGET_M5DIAL
     u8g2.sendBuffer();
+#endif
 
     keypadUseType = KEYPAD_USE_OPERATION;
 
@@ -1423,10 +1430,12 @@ void clearPreferences() {
 //   Rotary Encoder
 // *********************************************************************************
 
+#ifndef TARGET_M5DIAL
 AiEsp32RotaryEncoder rotaryEncoder = AiEsp32RotaryEncoder(ROTARY_ENCODER_A_PIN, ROTARY_ENCODER_B_PIN, ROTARY_ENCODER_BUTTON_PIN, ROTARY_ENCODER_VCC_PIN, ROTARY_ENCODER_STEPS);
 void IRAM_ATTR readEncoderISR(void) {
   rotaryEncoder.readEncoder_ISR();
 }
+#endif
 
 void rotary_onButtonClick() {
    if (encoderUseType == ENCODER_USE_OPERATION) {
@@ -1469,6 +1478,10 @@ void rotary_onButtonClick() {
 }
 
 void rotary_loop() {
+#ifdef TARGET_M5DIAL
+  m5dial_loop();
+  return;
+#else
   if (rotaryEncoder.encoderChanged()) {   //don't print anything unless value changed
     
     encoderValue = rotaryEncoder.readEncoder();
@@ -1536,6 +1549,7 @@ void rotary_loop() {
   if (rotaryEncoder.isEncoderButtonClicked()) {
     rotary_onButtonClick();
   }
+#endif
 }
 
 void encoderSpeedChange(bool rotationIsClockwise, int speedChange) {
@@ -1672,6 +1686,7 @@ void batteryTest_loop() {
 //   keypad
 // *********************************************************************************
 
+#ifndef TARGET_M5DIAL
 void keypadEvent(KeypadEvent key) {
   debug_print("keypadEvent((): "); debug_println(key); 
   switch (keypad.getState()){
@@ -1693,6 +1708,7 @@ void keypadEvent(KeypadEvent key) {
     debug_print("Button "); debug_print(String(key - '0')); debug_println(" unknown.");
   }
 }
+#endif
 
 
 // *********************************************************************************
@@ -1930,12 +1946,18 @@ void setup() {
   WiFi.disconnect();
   delay(1000);
 
+#ifdef TARGET_M5DIAL
+  debug_println("M5Dial Start");
+  m5dial_init();
+  delay(500);
+#else
   debug_println("u8g2 Start"); 
   // u8g2.setI2CAddress(0x3C * 2);
   // u8g2.setBusClock(100000);
   u8g2.begin();
   u8g2.firstPage();
   delay(1000);
+#endif
 
   debug_println("Battery Start"); 
   batteryTest_loop();  // do the battery check once to start
@@ -1944,6 +1966,7 @@ void setup() {
   writeOledBattery();
   writeOledArray(false, false, true, true);
 
+#ifndef TARGET_M5DIAL
   debug_println("Encoder Start"); 
   rotaryEncoder.begin();  //initialize rotary encoder
   rotaryEncoder.setup(readEncoderISR);
@@ -1966,6 +1989,7 @@ void setup() {
 
   debug_println("Sleep Enable Start"); 
   esp_sleep_enable_ext0_wakeup(GPIO_NUM_13,0); //1 = High, 0 = Low
+#endif
 
   keypadUseType = KEYPAD_USE_SELECT_SSID;
   encoderUseType = ENCODER_USE_OPERATION;
@@ -2023,8 +2047,10 @@ void loop() {
       }
     }
   }
+#ifndef TARGET_M5DIAL
   // char key = keypad.getKey();
   keypad.getKey(); 
+#endif
   if (useRotaryEncoderForThrottle) { rotary_loop(); }
   else { throttlePot_loop(); }
   additionalButtonLoop(); 
@@ -4031,6 +4057,16 @@ void writeOledSpeed() {
     setMenuTextForOled(menu_menu_hash_is_functions);
   }
 
+#ifdef TARGET_M5DIAL
+  m5dial_render_speed(sLocos,
+                      sSpeed,
+                      sDirection,
+                      (wiThrottleProtocol.getNumberOfLocomotives(currentThrottleIndexChar) > 0),
+                      foundNextThrottle,
+                      sNextThrottleNo,
+                      sNextThrottleSpeedAndDirection);
+  return;
+#else
   writeOledArray(false, false, false, drawTopLine);
 
   // special case for USE_LARGER_FONT_FOR_LOCOS
@@ -4104,9 +4140,11 @@ void writeOledSpeed() {
   u8g2.sendBuffer();
 
   // debug_println("writeOledSpeed(): end");
+#endif
 }
 
 void writeOledSpeedStepMultiplier() {
+#ifndef TARGET_M5DIAL
   if (speedStep != currentSpeedStep[currentThrottleIndex]) {
     // oledText[3] = "X " + String(speedStepCurrentMultiplier);
     u8g2.setDrawColor(1);
@@ -4116,17 +4154,21 @@ void writeOledSpeedStepMultiplier() {
     // u8g2.drawStr(0, 37, ("X " + String(speedStepCurrentMultiplier)).c_str());
     u8g2.drawStr(9, 37, String(speedStepCurrentMultiplier).c_str());
   }
+#endif
 }
 
 void writeOledGuestMode() {
+#ifndef TARGET_M5DIAL
   if (guestModeActive) {
     u8g2.setDrawColor(1);
     u8g2.setFont(FONT_GLYPHS);
     u8g2.drawGlyph(1, 30, glyph_guest_mode);  
   }
+#endif
 }
 
 void writeOledBattery() {
+#ifndef TARGET_M5DIAL
   // debug_print("writeOledBattery(): time: "); debug_println(lastBatteryCheckTime);
   if ( (useBatteryTest) && (showBatteryTest!=NONE) && (lastBatteryCheckTime>0)) {
     // debug_println("writeOledBattery(): do it"); 
@@ -4156,9 +4198,11 @@ void writeOledBattery() {
       }
     }
   }
+#endif
 }
 
 void writeOledFunctions() {
+#ifndef TARGET_M5DIAL
   lastOledScreen = last_oled_screen_speed;
 
   debug_println("writeOledFunctions():");
@@ -4172,6 +4216,7 @@ void writeOledFunctions() {
      }
    }
   debug_println("writeOledFunctions(): end");
+#endif
 }
 
 void writeOledArray(bool isThreeColumns, bool isPassword) {
@@ -4191,6 +4236,10 @@ void writeOledArray(int numberOfColumns, bool isPassword, bool sendBuffer, bool 
 }
 
 void writeOledArray(int numberOfColumns, bool isPassword, bool sendBuffer, bool drawTopLine, bool scrollItems, bool ScrollTopLine) {
+#ifdef TARGET_M5DIAL
+  m5dial_render_array(numberOfColumns, isPassword, drawTopLine, scrollItems, ScrollTopLine);
+  return;
+#else
   // debug_println("Start writeOledArray()");
   u8g2.clearBuffer();					// clear the internal memory
 
@@ -4268,6 +4317,7 @@ void writeOledArray(int numberOfColumns, bool isPassword, bool sendBuffer, bool 
 
   if (sendBuffer) u8g2.sendBuffer();					// transfer internal memory to the display
   // debug_println("writeOledArray(): end ");
+#endif
 }
 
 void clearOledArray() {
@@ -4322,6 +4372,10 @@ void deepSleepStart(int shutdownReason) {
   writeOledArray(false, false, true, true);
   delay(delayPeriod);
 
+#ifdef TARGET_M5DIAL
+  m5dial_deep_sleep();
+#else
   u8g2.setPowerSave(1);
   esp_deep_sleep_start();
+#endif
 }

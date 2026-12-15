@@ -61,11 +61,13 @@ const String appVersion = "v1.124";
     #define KEYPAD_COLUMN_PINS { 4, 0, 2}
 #endif
 
+#ifndef TARGET_M5DIAL
 char keys[ROW_NUM][COLUMN_NUM] = {KEYPAD_KEYS};
 byte pin_rows[ROW_NUM]      = KEYPAD_ROW_PINS; // GIOP19, GIOP18, GIOP5, GIOP17 connect to the row pins
 byte pin_column[COLUMN_NUM] = KEYPAD_COLUMN_PINS;   // GIOP16, GIOP4, GIOP0 connect to the column pins
 
 Keypad keypad = Keypad( makeKeymap(keys), pin_rows, pin_column, ROW_NUM, COLUMN_NUM );
+#endif
 
 #ifndef KEYPAD_DEBOUNCE_TIME
     #define KEYPAD_DEBOUNCE_TIME 10
@@ -608,7 +610,11 @@ const int glyph_speed_step = 0x00d6;
 // if defined in config_buttons.h these values will be overwritten
 //
 #ifndef ENCODER_ROTATION_CLOCKWISE_IS_INCREASE_SPEED
+  #ifdef TARGET_M5DIAL
+   #define ENCODER_ROTATION_CLOCKWISE_IS_INCREASE_SPEED true
+  #else
    #define ENCODER_ROTATION_CLOCKWISE_IS_INCREASE_SPEED false // counter clockwise
+  #endif
 #endif 
 #ifndef TOGGLE_DIRECTION_ON_ENCODER_BUTTON_PRESSED_WHEN_STATIONAY
    #define TOGGLE_DIRECTION_ON_ENCODER_BUTTON_PRESSED_WHEN_STATIONAY true
@@ -920,6 +926,7 @@ const char ssidPasswordBlankChar = 164;
 // *******************************************************************************************************************
 // OLED
 
+#ifndef TARGET_M5DIAL
 #ifdef U8X8_HAVE_HW_SPI
     #include <SPI.h>                       // add to include path [Arduino install]\hardware\arduino\avr\libraries\SPI\src
 #endif
@@ -933,6 +940,7 @@ const char ssidPasswordBlankChar = 164;
     U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, /* reset=*/ U8X8_PIN_NONE, /* clock=*/ 22, /* data=*/ 23);
 #else
     OLED_TYPE
+#endif
 #endif
 
 // *******************************************************************************************************************
