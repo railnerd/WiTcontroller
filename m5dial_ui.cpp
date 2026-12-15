@@ -62,6 +62,9 @@ static String lastSpeedNextInfo = "";
 
 // Encoder / button state
 static long lastEncoderDetent = 0;
+static unsigned long lastEncoderMoveMs = 0;
+static int lastEncoderDir = 0;
+static int encoderSameDirStreak = 0;
 static unsigned long lastBezelButtonPressMs = 0;
 static bool longPressEstopFired = false;
 
@@ -529,6 +532,37 @@ void m5dial_render_array(int numberOfColumns,
   canvas.pushSprite(&M5Dial.Display, 0, 0);
 }
 
+static int computeVelocitySpeedStep(long delta, unsigned long nowMs) {
+  int dir = (delta > 0) ? 1 : -1;
+  unsigned long dt = nowMs - lastEncoderMoveMs;
+  if (dir != lastEncoderDir || dt > 350) {
+    encoderSameDirStreak = 0;
+  } else {
+    encoderSameDirStreak++;
+  }
+  lastEncoderMoveMs = nowMs;
+  lastEncoderDir = dir;
+
+  long count = abs(delta);
+  if (count < 1) count = 1;
+  unsigned long msPerDetent = dt / (unsigned long)count;
+
+  int stepsPerDetent = 1;
+  if (encoderSameDirStreak > 0) {
+    if (msPerDetent < 50) {
+      stepsPerDetent = 20;
+    } else if (msPerDetent < 95) {
+      stepsPerDetent = 12;
+    } else if (msPerDetent < 180) {
+      stepsPerDetent = 5;
+    }
+  }
+
+  int totalStep = stepsPerDetent * (int)count * max(1, speedStepCurrentMultiplier);
+  if (totalStep > 40) totalStep = 40;
+  return totalStep;
+}
+
 void m5dial_loop() {
   M5Dial.update();
 
@@ -543,10 +577,7 @@ void m5dial_loop() {
       if (encoderUseType == ENCODER_USE_OPERATION) {
         char throttleChar = '0' + currentThrottleIndex;
         if (wiThrottleProtocol.getNumberOfLocomotives(throttleChar) > 0) {
-          int step = currentSpeedStep[currentThrottleIndex];
-          if (abs(delta) >= 3) {
-            step *= SPEED_STEP_MULTIPLIER;
-          }
+          int step = computeVelocitySpeedStep(delta, millis());
           encoderSpeedChange(delta > 0, step);
         }
       } else {
