@@ -20,8 +20,14 @@
 #ifndef MAX_FUNCTIONS
   #define MAX_FUNCTIONS 32
 #endif
+#ifndef KEYPAD_USE_OPERATION
+  #define KEYPAD_USE_OPERATION 0
+#endif
 #ifndef KEYPAD_USE_ENTER_WITHROTTLE_SERVER
   #define KEYPAD_USE_ENTER_WITHROTTLE_SERVER 4
+#endif
+#ifndef KEYPAD_USE_SELECT_FUNCTION
+  #define KEYPAD_USE_SELECT_FUNCTION 9
 #endif
 
 static const char kSsidPasswordBlankChar = 164;
@@ -29,6 +35,8 @@ static const char kSsidPasswordBlankChar = 164;
 // Additional globals defined in WiTcontroller.ino
 extern WiThrottleProtocol wiThrottleProtocol;
 extern bool guestModeActive;
+extern bool menuIsShowing;
+extern bool dropBeforeAcquire;
 extern int speedStepCurrentMultiplier;
 extern String oledText[];
 extern bool oledTextInvert[];
@@ -77,11 +85,25 @@ static char activeTouchKey = 0;
 static char activeInlineKey = 0;
 
 // Large scrollable menu/list state
-static int listItemsIdx[18];
+static int listItemsIdx[MAX_FUNCTIONS];
 static int listItemCount = 0;
 static int listScrollOffset = 0;
 static int listSelectedIdx = 0;
 static String lastListSignature = "";
+static bool listIsUnifiedFunctions = false;
+static uint32_t lastRenderedFnMask = 0;
+static bool suppressSpeedRender = false;
+
+// Auto-dim & touch gesture state
+static unsigned long lastActivityMs = 0;
+static bool screenDimmed = false;
+static const unsigned long kDimTimeoutMs = 60000;
+static const uint8_t kBrightActive = 128;
+static const uint8_t kBrightDim = 16;
+
+static bool touchWakeConsumed = false;
+static char activeFunctionKey = 0;
+static int activeDirectFn = -1;
 
 // Colors
 static const uint16_t kColBg         = TFT_BLACK;
@@ -105,16 +127,24 @@ static void drawBottomBar(const char* leftLabel, const char* midLabel, const cha
   canvas.setTextSize(1);
 
   if (midLabel == nullptr || midLabel[0] == '\0') {
-    // 2 wider buttons
-    canvas.fillRoundRect(40, 178, 76, 30, 6, kColBtnBg);
-    canvas.drawRoundRect(40, 178, 76, 30, 6, kColBtnBorder);
-    canvas.setTextColor(TFT_WHITE, kColBtnBg);
-    canvas.drawString(leftLabel, 78, 193);
+    if (rightLabel == nullptr || rightLabel[0] == '\0') {
+      // 1 centered button
+      canvas.fillRoundRect(76, 178, 88, 30, 6, kColBtnBg);
+      canvas.drawRoundRect(76, 178, 88, 30, 6, kColBtnBorder);
+      canvas.setTextColor(TFT_WHITE, kColBtnBg);
+      canvas.drawString(leftLabel, 120, 193);
+    } else {
+      // 2 wider buttons
+      canvas.fillRoundRect(40, 178, 76, 30, 6, kColBtnBg);
+      canvas.drawRoundRect(40, 178, 76, 30, 6, kColBtnBorder);
+      canvas.setTextColor(TFT_WHITE, kColBtnBg);
+      canvas.drawString(leftLabel, 78, 193);
 
-    canvas.fillRoundRect(124, 178, 76, 30, 6, kColBtnBg);
-    canvas.drawRoundRect(124, 178, 76, 30, 6, kColBtnBorder);
-    canvas.setTextColor(TFT_WHITE, kColBtnBg);
-    canvas.drawString(rightLabel, 162, 193);
+      canvas.fillRoundRect(124, 178, 76, 30, 6, kColBtnBg);
+      canvas.drawRoundRect(124, 178, 76, 30, 6, kColBtnBorder);
+      canvas.setTextColor(TFT_WHITE, kColBtnBg);
+      canvas.drawString(rightLabel, 162, 193);
+    }
   } else {
     // 3 buttons
     canvas.fillRoundRect(28, 178, 56, 30, 6, kColBtnBg);
@@ -226,6 +256,7 @@ static void drawInlineNumericEntry() {
   title.trim();
   if (title.startsWith(">> ")) title = title.substring(3);
   if (title.endsWith(":")) title = title.substring(0, title.length() - 1);
+  if (title == "Add Loco") title = "Select Loco";
   if (keypadUseType == KEYPAD_USE_ENTER_WITHROTTLE_SERVER) {
     title = "Server IP:Port";
   }
@@ -369,6 +400,31 @@ static String collapseSpaces(String s) {
   return out;
 }
 
+static String stripLeadingDigitPrefix(const String& s) {
+  unsigned int i = 0;
+  while (i < s.length() && s.charAt(i) == ' ') i++;
+  if (i < s.length() && s.charAt(i) >= '0' && s.charAt(i) <= '9') {
+    i++;
+    if (i < s.length() && s.charAt(i) == ':') {
+      i++;
+      while (i < s.length() && s.charAt(i) == ' ') i++;
+      String rest = s.substring(i);
+      if (rest.length() > 0) return rest;
+    }
+  }
+  return s;
+}
+
+static bool markUserActivity() {
+  lastActivityMs = millis();
+  if (screenDimmed) {
+    M5Dial.Display.setBrightness(kBrightActive);
+    screenDimmed = false;
+    return true;
+  }
+  return false;
+}
+
 static void redrawCurrentScreen() {
   if (currentScreenMode == SCREEN_SPEED) {
     m5dial_render_speed(lastSpeedLocos, lastSpeedStr, lastSpeedDir,
@@ -398,9 +454,79 @@ static void stepPasswordChar(int dir) {
 // Public HAL Implementation
 // ---------------------------------------------------------------------------
 
+static bool isHiddenMenuItem(const String& rawText) {
+  if (!menuIsShowing || keypadUseType != KEYPAD_USE_OPERATION) return false;
+  String label = stripLeadingDigitPrefix(collapseSpaces(rawText));
+  if (label.length() == 0 || (label.length() == 2 && label.charAt(1) == ':')) return true; // hides blank TBA item
+  // Main menu items to hide
+  if (label == "Toggle Dir") return true;
+  if (label == "X SpeedStep") return true;
+  if (label == "Function") return true;
+  // Extras sub-menu items to hide
+  if (label == "Fnc/Key Tgl") return true;
+  if (label == "Edt Consist") return true;
+  if (label == "Heartbt Tgl") return true;
+  if (label == "#Throttles +") return true;
+  if (label == "#Throttles -") return true;
+  if (label == "1 Loco Tgl") return true;
+  return false;
+}
+
+static uint32_t buildFunctionStateMask() {
+  uint32_t mask = 0;
+  for (int i = 0; i < MAX_FUNCTIONS && i < 32; i++) {
+    if (functionStates[currentThrottleIndex][i]) mask |= (1UL << i);
+  }
+  return mask;
+}
+
 static void collectSelectableListItems(int numberOfColumns) {
   listItemCount = 0;
+  listIsUnifiedFunctions = false;
   bool hasDigitItem = false;
+
+  if (keypadUseType == KEYPAD_USE_SELECT_FUNCTION) {
+    char throttleChar = '0' + currentThrottleIndex;
+    if (wiThrottleProtocol.getNumberOfLocomotives(throttleChar) > 0) {
+      listIsUnifiedFunctions = true;
+      bool hasAnyLabel = false;
+      for (int fn = 0; fn < MAX_FUNCTIONS; fn++) {
+        String lbl = functionLabels[currentThrottleIndex][fn];
+        lbl.trim();
+        if (lbl.length() > 0) {
+          hasAnyLabel = true;
+          break;
+        }
+      }
+      if (hasAnyLabel) {
+        for (int fn = 0; fn < MAX_FUNCTIONS; fn++) {
+          String lbl = functionLabels[currentThrottleIndex][fn];
+          lbl.trim();
+          if (lbl.length() > 0) {
+            listItemsIdx[listItemCount++] = fn;
+          }
+        }
+      } else {
+        int maxFallback = (MAX_FUNCTIONS < 29) ? MAX_FUNCTIONS : 29;
+        for (int fn = 0; fn < maxFallback; fn++) {
+          listItemsIdx[listItemCount++] = fn;
+        }
+      }
+      String sig = "FN|" + String(currentThrottleIndex) + "|" + String(listItemCount);
+      if (sig != lastListSignature) {
+        lastListSignature = sig;
+        listScrollOffset = 0;
+        listSelectedIdx = 0;
+      } else {
+        if (listSelectedIdx >= listItemCount) listSelectedIdx = listItemCount - 1;
+        if (listSelectedIdx < 0) listSelectedIdx = 0;
+        if (listScrollOffset > listSelectedIdx) listScrollOffset = listSelectedIdx;
+        if (listScrollOffset + 4 <= listSelectedIdx) listScrollOffset = listSelectedIdx - 3;
+        if (listScrollOffset < 0) listScrollOffset = 0;
+      }
+      return;
+    }
+  }
 
   if (numberOfColumns == 3) {
     for (int col = 0; col < 3; col++) {
@@ -416,14 +542,14 @@ static void collectSelectableListItems(int numberOfColumns) {
   } else {
     for (int i = 0; i <= 4; i++) {
       if (oledText[i].length() > 0 && extractLeadingDigit(oledText[i]) != 0) {
-        if (oledText[i].indexOf("Toggle Dir") >= 0) continue;
+        if (isHiddenMenuItem(oledText[i])) continue;
         listItemsIdx[listItemCount++] = i;
         hasDigitItem = true;
       }
     }
     for (int i = 6; i <= 10; i++) {
       if (oledText[i].length() > 0 && extractLeadingDigit(oledText[i]) != 0) {
-        if (oledText[i].indexOf("Toggle Dir") >= 0) continue;
+        if (isHiddenMenuItem(oledText[i])) continue;
         listItemsIdx[listItemCount++] = i;
         hasDigitItem = true;
       }
@@ -449,16 +575,59 @@ static void collectSelectableListItems(int numberOfColumns) {
   }
 }
 
+static void drawFnIcon(int fn, int cx, int cy, bool isOn) {
+  if (fn == 0) {
+    // Lightbulb / Headlight
+    uint16_t bulbCol = isOn ? TFT_YELLOW : TFT_WHITE;
+    canvas.fillCircle(cx, cy - 2, 4, bulbCol);
+    canvas.fillRect(cx - 2, cy + 3, 5, 3, 0xC618);
+    if (isOn) {
+      canvas.drawLine(cx, cy - 9, cx, cy - 7, TFT_YELLOW);
+      canvas.drawLine(cx - 7, cy - 2, cx - 5, cy - 2, TFT_YELLOW);
+      canvas.drawLine(cx + 5, cy - 2, cx + 7, cy - 2, TFT_YELLOW);
+      canvas.drawLine(cx - 6, cy - 7, cx - 4, cy - 5, TFT_YELLOW);
+      canvas.drawLine(cx + 4, cy - 5, cx + 6, cy - 7, TFT_YELLOW);
+    }
+  } else if (fn == 1) {
+    // Bell
+    uint16_t bellCol = isOn ? TFT_YELLOW : TFT_WHITE;
+    canvas.fillCircle(cx, cy - 7, 1, bellCol);
+    canvas.fillCircle(cx, cy - 2, 4, bellCol);
+    canvas.fillRect(cx - 4, cy - 2, 9, 5, bellCol);
+    canvas.fillRect(cx - 6, cy + 3, 13, 2, bellCol);
+    canvas.fillCircle(cx, cy + 6, 1, bellCol);
+    if (isOn) {
+      canvas.drawLine(cx - 9, cy - 3, cx - 7, cy - 1, TFT_YELLOW);
+      canvas.drawLine(cx + 7, cy - 1, cx + 9, cy - 3, TFT_YELLOW);
+    }
+  } else if (fn == 2) {
+    // Horn / Trumpet
+    uint16_t hornCol = TFT_WHITE;
+    canvas.fillRect(cx - 8, cy - 2, 3, 4, hornCol);
+    canvas.fillRect(cx - 5, cy - 1, 7, 2, hornCol);
+    canvas.fillTriangle(cx + 1, cy - 1, cx + 7, cy - 6, cx + 7, cy + 6, hornCol);
+    canvas.fillTriangle(cx + 1, cy + 1, cx + 1, cy - 1, cx + 7, cy + 6, hornCol);
+    if (isOn) {
+      canvas.drawLine(cx + 9, cy - 3, cx + 11, cy - 5, TFT_YELLOW);
+      canvas.drawLine(cx + 9, cy, cx + 12, cy, TFT_YELLOW);
+      canvas.drawLine(cx + 9, cy + 3, cx + 11, cy + 5, TFT_YELLOW);
+    }
+  }
+}
+
 void m5dial_init() {
   auto cfg = M5.config();
   M5Dial.begin(cfg, true, false);
-  M5Dial.Display.setBrightness(128);
+  M5Dial.Display.setBrightness(kBrightActive);
 
   canvas.setColorDepth(8);
   canvas.createSprite(240, 240);
   canvas.setTextWrap(false);
 
   lastEncoderDetent = M5Dial.Encoder.read() / 4;
+  lastActivityMs = millis();
+  screenDimmed = false;
+  dropBeforeAcquire = true;
 }
 
 void m5dial_render_speed(const String& sLocos,
@@ -468,6 +637,7 @@ void m5dial_render_speed(const String& sLocos,
                          bool foundNextThrottle,
                          const String& sNextThrottleNo,
                          const String& sNextThrottleSpeedAndDirection) {
+  if (suppressSpeedRender) return;
   currentScreenMode = SCREEN_SPEED;
   lastSpeedLocos = sLocos;
   lastSpeedStr = sSpeed;
@@ -498,20 +668,10 @@ void m5dial_render_speed(const String& sLocos,
     }
   }
 
-  // Top throttle badge (T1..T6)
-  canvas.setFont(&fonts::Font2);
-  canvas.fillRoundRect(68, 32, 38, 22, 5, kColHeader);
-  canvas.setTextDatum(MC_DATUM);
-  canvas.setTextSize(1);
-  canvas.setTextColor(TFT_WHITE, kColHeader);
-  String tBadge = "T" + String(currentThrottleIndex + 1);
-  canvas.drawString(tBadge, 87, 43);
-
-  // Track power pill
+  // Non-interactive track power status dot
   uint16_t pwrCol = (trackPower == PowerOn) ? 0x04A0 : ((trackPower == PowerOff) ? kColStop : 0x4208);
-  canvas.fillRoundRect(130, 32, 44, 22, 5, pwrCol);
-  canvas.setTextColor(TFT_WHITE, pwrCol);
-  canvas.drawString("PWR", 152, 43);
+  canvas.fillCircle(120, 34, 5, pwrCol);
+  canvas.drawCircle(120, 34, 6, kColBtnBorder);
 
   // Loco name / address (Font4 for short addresses, Font2 for long consists)
   canvas.setTextDatum(MC_DATUM);
@@ -526,7 +686,7 @@ void m5dial_render_speed(const String& sLocos,
       locoDisplay = locoDisplay.substring(0, 16);
     }
   }
-  canvas.drawString(locoDisplay, 120, 72);
+  canvas.drawString(locoDisplay, 120, 58);
   canvas.setFont(&fonts::Font0);
 
   // Center speed readout
@@ -537,12 +697,12 @@ void m5dial_render_speed(const String& sLocos,
     canvas.setFont(&fonts::FreeSansBold24pt7b);
     canvas.setTextSize(1);
     canvas.setTextColor(spdCol, kColBg);
-    canvas.drawString(sSpeed, 120, 108);
+    canvas.drawString(sSpeed, 120, 104);
 
     canvas.setFont(&fonts::FreeSansBold12pt7b);
     canvas.setTextSize(1);
     canvas.setTextColor(dirCol, kColBg);
-    canvas.drawString(sDirection, 120, 140);
+    canvas.drawString(sDirection, 120, 134);
   } else {
     canvas.setFont(&fonts::Font2);
     canvas.setTextSize(1);
@@ -568,27 +728,17 @@ void m5dial_render_speed(const String& sLocos,
     canvas.drawString("GUEST", 44, 118);
   }
 
-  // Active function pills (F0..F9)
-  int pillX = 36;
-  int shownFns = 0;
-  canvas.setFont(&fonts::Font2);
-  for (int i = 0; i < 10 && shownFns < 6; i++) {
-    if (functionStates[currentThrottleIndex][i]) {
-      canvas.fillRoundRect(pillX, 154, 26, 18, 4, kColHighlight);
-      canvas.setTextColor(TFT_WHITE, kColHighlight);
-      canvas.drawString("F" + String(i), pillX + 13, 163);
-      pillX += 29;
-      shownFns++;
+  // Tactile F0 (Light), F1 (Bell), F2 (Horn) icon buttons on throttle face
+  if (hasLoco) {
+    for (int fn = 0; fn < 3; fn++) {
+      int bx = 38 + fn * 56;
+      bool isOn = functionStates[currentThrottleIndex][fn] || (activeDirectFn == fn);
+      uint16_t bg = isOn ? ((fn == 2) ? kColRev : kColHighlight) : kColBtnBg;
+      uint16_t border = isOn ? TFT_WHITE : kColBtnBorder;
+      canvas.fillRoundRect(bx, 148, 52, 24, 5, bg);
+      canvas.drawRoundRect(bx, 148, 52, 24, 5, border);
+      drawFnIcon(fn, bx + 26, 160, isOn);
     }
-  }
-  canvas.setFont(&fonts::Font0);
-
-  // Next throttle summary if present and no functions crowding
-  if (foundNextThrottle && shownFns == 0) {
-    canvas.setTextColor(0xAD55, kColBg);
-    String nextTxt = "T" + sNextThrottleNo + ": " + sNextThrottleSpeedAndDirection;
-    nextTxt.trim();
-    canvas.drawString(nextTxt, 120, 159);
   }
 
   drawBottomBar("*MENU", nullptr, "#FN");
@@ -713,9 +863,35 @@ void m5dial_render_array(int numberOfColumns,
       int h = 29;
 
       bool isFocused = (itemPos == listSelectedIdx);
-      bool isInverted = oledTextInvert[idx];
-
-      uint16_t bg = isInverted ? kColHighlight : 0x18E3;
+      String txt;
+      uint16_t bg = 0x18E3;
+      if (listIsUnifiedFunctions) {
+        int fn = idx;
+        bool isOn = functionStates[currentThrottleIndex][fn] || (activeDirectFn == fn);
+        bg = isOn ? kColHighlight : 0x18E3;
+        String lbl = functionLabels[currentThrottleIndex][fn];
+        lbl.trim();
+        txt = (lbl.length() > 0) ? ("F" + String(fn) + " " + lbl) : ("F" + String(fn));
+      } else {
+        bool isInverted = oledTextInvert[idx];
+        txt = stripLeadingDigitPrefix(collapseSpaces(oledText[idx]));
+        bg = isInverted ? kColHighlight : 0x18E3;
+        if (menuIsShowing && keypadUseType == KEYPAD_USE_OPERATION) {
+          if (txt == "Add Loco") {
+            txt = "Select Loco";
+          } else if (txt == "Drop Loco") {
+            txt = "Release Loco";
+          } else if (txt == "Trk Power") {
+            if (trackPower == PowerOn) {
+              txt = "Trk Power: ON";
+              if (!isInverted) bg = 0x0320;
+            } else if (trackPower == PowerOff) {
+              txt = "Trk Power: OFF";
+              if (!isInverted) bg = 0x6000;
+            }
+          }
+        }
+      }
       uint16_t fg = TFT_WHITE;
       uint16_t border = isFocused ? TFT_WHITE : kColBtnBorder;
 
@@ -725,7 +901,6 @@ void m5dial_render_array(int numberOfColumns,
         canvas.drawRoundRect(x + 1, y + 1, w - 2, h - 2, 6, kColFwd);
       }
 
-      String txt = collapseSpaces(oledText[idx]);
       int maxChars = (r == 0) ? 17 : 21;
       if (txt.length() > maxChars) txt = txt.substring(0, maxChars);
       canvas.setTextColor(fg, bg);
@@ -735,16 +910,23 @@ void m5dial_render_array(int numberOfColumns,
     canvas.setFont(&fonts::Font0);
     canvas.setTextDatum(MC_DATUM);
     canvas.setTextColor(0xAD55, kColBg);
+    bool isSingleBackList = listIsUnifiedFunctions || (menuIsShowing && keypadUseType == KEYPAD_USE_OPERATION);
+    if (listIsUnifiedFunctions) {
+      lastRenderedFnMask = buildFunctionStateMask();
+    }
     if (listItemCount > visibleRows) {
       int startItem = listScrollOffset + 1;
       int endItem = min(listScrollOffset + visibleRows, listItemCount);
       canvas.drawString(String(startItem) + "-" + String(endItem) + " of " + String(listItemCount) + "  (turn dial)", 120, 168);
-      drawBottomBar("Back", "MORE", "Next");
-    } else {
+    } else if (!listIsUnifiedFunctions) {
       String hint = oledText[5];
       hint.trim();
       if (hint.length() > 26) hint = hint.substring(0, 26);
       if (hint.length() > 0) canvas.drawString(hint, 120, 168);
+    }
+    if (isSingleBackList) {
+      drawBottomBar("Back", nullptr, nullptr);
+    } else {
       drawBottomBar("* Back", nullptr, "# Next");
     }
 
@@ -873,12 +1055,19 @@ static int computeVelocitySpeedStep(long delta, unsigned long nowMs) {
 void m5dial_loop() {
   M5Dial.update();
 
+  if (currentScreenMode == SCREEN_ARRAY && listIsUnifiedFunctions && !keypadOverlayActive) {
+    if (buildFunctionStateMask() != lastRenderedFnMask) {
+      redrawCurrentScreen();
+    }
+  }
+
   // 1. Rotary encoder (4 counts per physical detent on M5Dial)
   long rawPos = M5Dial.Encoder.read();
   long detent = rawPos / 4;
   if (detent != lastEncoderDetent) {
     long delta = detent - lastEncoderDetent;
     lastEncoderDetent = detent;
+    markUserActivity();
 
     if ((millis() - lastBezelButtonPressMs) >= ROTARY_ENCODER_DEBOUNCE_TIME) {
       if (currentScreenMode == SCREEN_ARRAY && !lastArrayIsPassword && !lastArrayIsNumericEntry && listItemCount > 0) {
@@ -896,8 +1085,15 @@ void m5dial_loop() {
       } else if (encoderUseType == ENCODER_USE_OPERATION) {
         char throttleChar = '0' + currentThrottleIndex;
         if (wiThrottleProtocol.getNumberOfLocomotives(throttleChar) > 0) {
+          int prevSpeed = currentSpeed[currentThrottleIndex];
           int step = computeVelocitySpeedStep(delta, millis());
           encoderSpeedChange(delta > 0, step);
+          int newSpeed = currentSpeed[currentThrottleIndex];
+          if (newSpeed == 0 && prevSpeed > 0) {
+            M5Dial.Speaker.tone(1800, 35);
+          } else if (newSpeed != prevSpeed) {
+            M5Dial.Speaker.tone(2400 + newSpeed * 12, 6);
+          }
         }
       } else {
         // ENCODER_USE_SSID_PASSWORD
@@ -910,23 +1106,47 @@ void m5dial_loop() {
   if (M5Dial.BtnA.pressedFor(1200) && !longPressEstopFired) {
     longPressEstopFired = true;
     lastBezelButtonPressMs = millis();
+    markUserActivity();
     if (encoderUseType == ENCODER_USE_OPERATION) {
       M5Dial.Speaker.tone(2500, 40);
       speedEstop();
     }
   }
   if (M5Dial.BtnA.wasReleased()) {
+    markUserActivity();
     if (!longPressEstopFired) {
       lastBezelButtonPressMs = millis();
-      M5Dial.Speaker.tone(4000, 15);
       if (currentScreenMode == SCREEN_ARRAY && !lastArrayIsPassword && !lastArrayIsNumericEntry && listItemCount > 0 && listSelectedIdx >= 0 && listSelectedIdx < listItemCount) {
-        char d = extractLeadingDigit(oledText[listItemsIdx[listSelectedIdx]]);
-        if (d != 0) {
-          doKeyPress(d, true);
-          doKeyPress(d, false);
+        if (listIsUnifiedFunctions) {
+          int fn = listItemsIdx[listSelectedIdx];
+          M5Dial.Speaker.tone(4000, 15);
+          suppressSpeedRender = true;
+          doFunction(currentThrottleIndex, fn, true);
+          doFunction(currentThrottleIndex, fn, false);
+          suppressSpeedRender = false;
+          redrawCurrentScreen();
+        } else {
+          M5Dial.Speaker.tone(4000, 15);
+          bool isReleaseLoco = menuIsShowing && keypadUseType == KEYPAD_USE_OPERATION &&
+                               stripLeadingDigitPrefix(collapseSpaces(oledText[listItemsIdx[listSelectedIdx]])) == "Drop Loco";
+          char d = extractLeadingDigit(oledText[listItemsIdx[listSelectedIdx]]);
+          if (d != 0) {
+            doKeyPress(d, true);
+            doKeyPress(d, false);
+            if (isReleaseLoco) {
+              doKeyPress('#', true);
+              doKeyPress('#', false);
+            }
+          }
         }
       } else {
+        Direction prevDir = currentDirection[currentThrottleIndex];
         rotary_onButtonClick();
+        if (currentScreenMode == SCREEN_SPEED && currentDirection[currentThrottleIndex] != prevDir) {
+          M5Dial.Speaker.tone((currentDirection[currentThrottleIndex] == Forward) ? 4400 : 2800, 25);
+        } else {
+          M5Dial.Speaker.tone(4000, 15);
+        }
       }
     }
     longPressEstopFired = false;
@@ -934,6 +1154,50 @@ void m5dial_loop() {
 
   // 3. Capacitive touch (FT3267)
   auto t = M5Dial.Touch.getDetail();
+
+  if (t.wasPressed()) {
+    if (markUserActivity()) {
+      touchWakeConsumed = true;
+      return;
+    }
+    touchWakeConsumed = false;
+  }
+  if (touchWakeConsumed) {
+    if (t.wasReleased()) touchWakeConsumed = false;
+    return;
+  }
+
+  // Always release any held momentary function regardless of screen transition
+  if (activeFunctionKey != 0) {
+    if (t.wasReleased() || !t.isPressed()) {
+      char rel = activeFunctionKey;
+      activeFunctionKey = 0;
+      doKeyPress(rel, false);
+    }
+    return;
+  }
+
+  // Always release any held F0/F1/F2 throttle-face or unified-function-list button
+  if (activeDirectFn >= 0) {
+    if (t.wasReleased() || !t.isPressed()) {
+      int fn = activeDirectFn;
+      activeDirectFn = -1;
+      bool stayOnFnList = (currentScreenMode == SCREEN_ARRAY && listIsUnifiedFunctions);
+      if (stayOnFnList) suppressSpeedRender = true;
+      doFunction(currentThrottleIndex, fn, false);
+      if (stayOnFnList) {
+        suppressSpeedRender = false;
+        redrawCurrentScreen();
+      }
+    }
+    return;
+  }
+
+  // Auto-dim backlight after inactivity
+  if (!screenDimmed && (millis() - lastActivityMs >= kDimTimeoutMs)) {
+    M5Dial.Display.setBrightness(kBrightDim);
+    screenDimmed = true;
+  }
 
   if (keypadOverlayActive) {
     if (t.wasPressed()) {
@@ -1005,42 +1269,74 @@ void m5dial_loop() {
     return;
   }
 
-  // Non-overlay touch handling
+  // Press-and-hold momentary functions on the unified Function list screen
+  if (currentScreenMode == SCREEN_ARRAY && !lastArrayIsPassword && !lastArrayIsNumericEntry &&
+      listItemCount > 0 && listIsUnifiedFunctions) {
+    if (t.wasPressed()) {
+      for (int r = 0; r < 4; r++) {
+        int itemPos = listScrollOffset + r;
+        if (itemPos >= listItemCount) break;
+        int bx = (r == 0) ? 42 : 24;
+        int bw = (r == 0) ? 156 : 192;
+        int by = 32 + r * 33;
+        if (t.x >= bx && t.x <= bx + bw && t.y >= by && t.y <= by + 29) {
+          listSelectedIdx = itemPos;
+          int fn = listItemsIdx[itemPos];
+          activeDirectFn = fn;
+          M5Dial.Speaker.tone(3500, 12);
+          suppressSpeedRender = true;
+          doFunction(currentThrottleIndex, fn, true);
+          suppressSpeedRender = false;
+          redrawCurrentScreen();
+          return;
+        }
+      }
+    }
+  }
+
+  // Non-overlay touch handling (immediate tap on press)
   if (t.wasPressed()) {
+    int tx = t.x;
+    int ty = t.y;
+
     // Bottom bar hit-testing (shared across Speed and Array screens)
-    if (t.y >= 174 && t.y <= 216) {
-      bool hasMidBtn = (currentScreenMode == SCREEN_ARRAY) &&
-                       (lastArrayIsPassword || (!lastArrayIsNumericEntry && listItemCount > 4));
-      if (hasMidBtn) {
-        if (t.x >= 28 && t.x <= 88) {
+    if (ty >= 174 && ty <= 216) {
+      bool isSingleBackList = (currentScreenMode == SCREEN_ARRAY) && !lastArrayIsPassword &&
+                              !lastArrayIsNumericEntry && listItemCount > 0 &&
+                              (listIsUnifiedFunctions || (menuIsShowing && keypadUseType == KEYPAD_USE_OPERATION));
+      if (isSingleBackList) {
+        if (tx >= 64 && tx <= 176) {
           M5Dial.Speaker.tone(3500, 12);
           doKeyPress('*', true);
           doKeyPress('*', false);
           return;
-        } else if (t.x >= 90 && t.x <= 150) {
+        }
+        return;
+      }
+      bool hasMidBtn = (currentScreenMode == SCREEN_ARRAY) && lastArrayIsPassword;
+      if (hasMidBtn) {
+        if (tx >= 28 && tx <= 88) {
           M5Dial.Speaker.tone(3500, 12);
-          if (lastArrayIsPassword) {
-            rotary_onButtonClick();
-          } else {
-            listScrollOffset += 4;
-            if (listScrollOffset >= listItemCount) listScrollOffset = 0;
-            listSelectedIdx = listScrollOffset;
-            redrawCurrentScreen();
-          }
+          doKeyPress('*', true);
+          doKeyPress('*', false);
           return;
-        } else if (t.x >= 152 && t.x <= 212) {
+        } else if (tx >= 90 && tx <= 150) {
+          M5Dial.Speaker.tone(3500, 12);
+          rotary_onButtonClick();
+          return;
+        } else if (tx >= 152 && tx <= 212) {
           M5Dial.Speaker.tone(3500, 12);
           doKeyPress('#', true);
           doKeyPress('#', false);
           return;
         }
       } else {
-        if (t.x >= 34 && t.x <= 118) {
+        if (tx >= 34 && tx <= 118) {
           M5Dial.Speaker.tone(3500, 12);
           doKeyPress('*', true);
           doKeyPress('*', false);
           return;
-        } else if (t.x >= 122 && t.x <= 206) {
+        } else if (tx >= 122 && tx <= 206) {
           M5Dial.Speaker.tone(3500, 12);
           doKeyPress('#', true);
           doKeyPress('#', false);
@@ -1050,42 +1346,43 @@ void m5dial_loop() {
     }
 
     if (currentScreenMode == SCREEN_SPEED) {
-      // Top-left throttle badge -> next throttle
-      if (t.y >= 26 && t.y <= 58 && t.x >= 58 && t.x <= 112) {
-        M5Dial.Speaker.tone(3800, 12);
-        nextThrottle();
-        return;
-      }
-      // Top-right power pill -> toggle track power
-      if (t.y >= 26 && t.y <= 58 && t.x >= 124 && t.x <= 182) {
-        M5Dial.Speaker.tone(3800, 12);
-        powerToggle();
-        return;
+      // Tactile F0, F1, F2 buttons on throttle face
+      if (lastSpeedHasLoco && ty >= 145 && ty <= 174) {
+        int fn = -1;
+        if (tx >= 36 && tx <= 91) fn = 0;
+        else if (tx >= 92 && tx <= 147) fn = 1;
+        else if (tx >= 148 && tx <= 204) fn = 2;
+        if (fn >= 0) {
+          activeDirectFn = fn;
+          M5Dial.Speaker.tone(3600, 12);
+          doFunction(currentThrottleIndex, fn, true);
+          return;
+        }
       }
       // Center speed readout -> stop / toggle direction
-      if (t.y >= 70 && t.y <= 150 && t.x >= 60 && t.x <= 180) {
+      if (ty >= 70 && ty <= 143 && tx >= 60 && tx <= 180) {
         M5Dial.Speaker.tone(4000, 15);
         rotary_onButtonClick();
         return;
       }
     } else if (lastArrayIsPassword) {
       // Dedicated password character picker hit-testing
-      if (t.y >= 96 && t.y <= 152) {
-        if (t.x >= 18 && t.x <= 66) {
+      if (ty >= 96 && ty <= 152) {
+        if (tx >= 18 && tx <= 66) {
           M5Dial.Speaker.tone(3200, 10);
           stepPasswordChar(-1);
           return;
-        } else if (t.x >= 70 && t.x <= 170) {
+        } else if (tx >= 70 && tx <= 170) {
           M5Dial.Speaker.tone(4000, 15);
           rotary_onButtonClick();
           return;
-        } else if (t.x >= 174 && t.x <= 222) {
+        } else if (tx >= 174 && tx <= 222) {
           M5Dial.Speaker.tone(3200, 10);
           stepPasswordChar(1);
           return;
         }
       }
-    } else if (listItemCount > 0) {
+    } else if (listItemCount > 0 && !listIsUnifiedFunctions) {
       // Large 4-row scrollable list hit-testing
       for (int r = 0; r < 4; r++) {
         int itemPos = listScrollOffset + r;
@@ -1093,13 +1390,19 @@ void m5dial_loop() {
         int bx = (r == 0) ? 42 : 24;
         int bw = (r == 0) ? 156 : 192;
         int by = 32 + r * 33;
-        if (t.x >= bx && t.x <= bx + bw && t.y >= by && t.y <= by + 29) {
+        if (tx >= bx && tx <= bx + bw && ty >= by && ty <= by + 29) {
           listSelectedIdx = itemPos;
+          bool isReleaseLoco = menuIsShowing && keypadUseType == KEYPAD_USE_OPERATION &&
+                               stripLeadingDigitPrefix(collapseSpaces(oledText[listItemsIdx[itemPos]])) == "Drop Loco";
           char d = extractLeadingDigit(oledText[listItemsIdx[itemPos]]);
           if (d != 0) {
             M5Dial.Speaker.tone(3500, 12);
             doKeyPress(d, true);
             doKeyPress(d, false);
+            if (isReleaseLoco) {
+              doKeyPress('#', true);
+              doKeyPress('#', false);
+            }
           }
           return;
         }
@@ -1115,7 +1418,7 @@ void m5dial_loop() {
             if (oledText[idx].length() == 0) continue;
             int bx = 28 + col * colW;
             int by = 46 + (row - 1) * 32;
-            if (t.x >= bx && t.x <= bx + colW - 4 && t.y >= by && t.y <= by + 26) {
+            if (tx >= bx && tx <= bx + colW - 4 && ty >= by && ty <= by + 26) {
               char d = extractLeadingDigit(oledText[idx]);
               if (d != 0) {
                 M5Dial.Speaker.tone(3500, 12);
@@ -1143,7 +1446,7 @@ void m5dial_loop() {
             if (oledText[idx].length() == 0) continue;
             int bx = 29 + col * (colW + 4);
             int by = baseY + r * stepY;
-            if (t.x >= bx && t.x <= bx + colW && t.y >= by && t.y <= by + rowH) {
+            if (tx >= bx && tx <= bx + colW && ty >= by && ty <= by + rowH) {
               char d = extractLeadingDigit(oledText[idx]);
               if (d != 0) {
                 M5Dial.Speaker.tone(3500, 12);
@@ -1161,7 +1464,7 @@ void m5dial_loop() {
 
 void m5dial_deep_sleep() {
   M5Dial.Display.sleep();
-  esp_sleep_enable_ext0_wakeup(GPIO_NUM_42, 0);
+  esp_sleep_enable_ext0_wakeup(GPIO_NUM_14, 0);  // FT3267 touch INT for USB wake
   M5Dial.Power.powerOff();
   esp_deep_sleep_start();
 }
